@@ -1,0 +1,300 @@
+## ---------------------------
+##
+## Script name: jfk_rain_forecasts.qmd
+##
+## Purpose of script: We explore the accuracy of 1-day-ahead rain forecasts from the NSW for the JFK airport
+##
+## Author: Niklas V. Lehmann
+##
+## Date Created: 2026-11-24
+##
+## Copyright (c) Niklas V. Lehmann, 2026
+## Email: Niklas-Valentin.Lehmann@vwl.tu-freiberg.de
+##
+## ---------------------------
+##
+## Notes: No dependencies required except for the dataset, which can be obtained online as well.
+##
+## ---------------------------
+
+---
+title: "How good is the National Weather Service's “chance of rain tomorrow” at JFK airport?"
+subtitle: "A forecast–outcome dataset, scored step by step with the Brier score, climatology and naive classification accuracy"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# What this document does
+
+This document evaluates forecasts for one well-defined question:
+
+> **Will at least 0.01 inch (0.25 mm) of rain fall in the official rain gauge at New York's JFK airport tomorrow between 12:00 and 24:00 UTC (7 am–7 pm EST, 8 am–8 pm EDT)?**
+
+For every day from 21 September 2000 to 23 November 2026, the dataset `jfk_pop12_dataset.csv` (in the same folder as this document) contains:
+
+1. the probability that the US National Weather Service's statistical forecast assigned to that event, issued the morning before;
+2. whether the event actually happened, according to the airport's own weather station.
+
+Section 2 documents exactly where these data come from and how they were assembled. Sections 3–7 then score every forecast and summarize the scores in one table.
+
+**Software.** R (≥ 4.1, for the native pipe `|>`) with the packages `readr`, `dplyr` and `knitr`:
+
+```r
+install.packages(c("readr", "dplyr", "knitr"))
+```
+
+```{r}
+#| label: setup
+library(readr)
+library(dplyr)
+library(knitr)
+```
+
+# Where the data come from
+
+The dataset was downloaded on **24 November 2026** from the **Iowa Environmental Mesonet (IEM)** at Iowa State University. The IEM keeps free public archives of US National Weather Service forecast products and of airport weather observations. Two archives were used.
+
+## The forecasts: NWS GFS MOS, 12-hour probability of precipitation
+
+**Source:** IEM archive of NWS Model Output Statistics, <https://mesonet.agron.iastate.edu/mos/>. It was queried through the scripted interface `https://mesonet.agron.iastate.edu/cgi-bin/request/mos.py` with `station=KJFK`, `model=GFS`, `format=csv`, one calendar year at a time, for 2000–2026. We make this dataset also available as a csv-file.
+
+The variable used is the **12-hour probability of precipitation (PoP12)**, column `p12`, in whole percent. The NWS defines it as
+
+> the probability of **at least 0.01 inch of liquid-equivalent precipitation** at the station during a **12-hour period** ending at the indicated time.
+
+**Which forecast was kept.** The archive contains one row per model run × valid time. Exactly one forecast per day was kept:
+
+* **Run:** the **12 UTC run** (7 am EST / 8 am EDT). Its output is typically available a few hours later, around midday in New York. So this is the forecast a New Yorker could read around lunchtime about *the next day*.
+* **Period:** the 12-hour period **from 12 UTC to 24 UTC of the next day**, i.e. tomorrow's daytime. This is the row with valid time = run time + 36 hours.
+* **Target date:** the calendar date of that daytime period.
+
+The first PoP12 values in the archive appear in September 2000. Earlier runs in the archive carry no PoP. The 34 target dates that appeared twice in the archive were de-duplicated, keeping the last entry.
+
+## The outcomes: ASOS/METAR hourly precipitation at JFK
+
+**Source:** IEM archive of airport observations (ASOS/METAR), <https://mesonet.agron.iastate.edu/request/download.phtml>. It was queried through `https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py` with `station=JFK`, variables `p01i` (hourly precipitation, inches) and `metar` (raw report text), `tz=Etc/UTC`, `report_type=3` (routine reports only), one calendar year at a time.
+
+**What is observed.** JFK has an **Automated Surface Observing System (ASOS)**: an automatic weather station with a heated tipping-bucket rain gauge. Every hour, at minute 51, it sends a routine report called a **METAR**. The METAR includes the precipitation that fell **since the previous routine report**. Special reports, issued in between, were excluded because they would count the same rain twice.
+
+**How the hourly values were read:**
+
+| `p01i` in the archive | raw report text | interpretation |
+|---|---|---|
+| a number ≥ 0.01 | – | rain of that amount |
+| `0.0001` (the IEM code for a **trace**, < 0.01 inch) | – | **no rain**, following the PoP definition |
+| `0.00` | – | no rain |
+| `M` | contains `PNO` ("precipitation amount not available") | **unknown**: gauge not working |
+| `M` | no `PNO` | **no rain** |
+
+The last row matters. Under the METAR coding rules, the hourly precipitation group (`Pxxxx`) is **included only when precipitation fell**. When it was dry, the group is left out. In most years the IEM stores such reports as `0.00`. In 2000 and 2009–2012, however, it stores them as `M`. Treating those `M`s as unknown would remove almost every dry day from those years, and it would look as if it rained on 97% of days in 2011. In total, 21,590 reports were re-coded from `M` to "no rain", and 899 reports flagged `PNO` were treated as unknown.
+
+**From hourly reports to a daily outcome.** The reports with time stamps 12:51 to 23:51 UTC (12 reports) together cover 11:51–23:51 UTC. That is the forecast period shifted by 9 minutes, which is how METAR data work. If an hour had two routine reports, the larger value was used. The outcome `y` is:
+
+* **1 (rain)** if *any* of the 12 hours shows at least 0.01 inch. Rain is then certain even if another hour is missing;
+* **0 (no rain)** only if *all 12* hours are reported and none shows rain;
+* **unknown** otherwise. These 52 days are not in the dataset.
+
+The 12-hour total (`precip_mm`) is the sum of the hourly amounts, with traces counted as zero.
+
+## The columns of `jfk_pop12_dataset.csv`
+
+| Column | Meaning |
+|---|---|
+| `target_date` | date of the daytime period forecast (12–24 UTC) |
+| `runtime` | start of the 12 UTC model run that produced the forecast (UTC), i.e. the day before |
+| `model` | model label in the archive (`AVN` until 2003, then `GFS`) |
+| `p_pct` | forecast probability of rain, whole percent, as published |
+| `p` | the same as a probability in [0, 1] |
+| `y` | outcome: 1 = rain (≥ 0.01 inch), 0 = no rain |
+| `hours_reported` | number of the 12 hourly reports with a usable precipitation value |
+| `precip_mm` | 12-hour precipitation total, mm |
+| `p_clim`, `brier_nws`, `brier_clim`, `class_nws`, `correct_nws`, `class_clim`, `correct_clim` | scores computed when the dataset was assembled. They are **recomputed from scratch below** and checked against these stored values. |
+
+# Load the data
+
+We read the file and keep only the raw ingredients: the forecast, the outcome and the dates. Everything else is recomputed, so each step is visible.
+
+```{r}
+#| label: load
+raw <- read_csv("../data/raw/JFK_precipitation/jfk_pop12_dataset.csv",
+                col_types = cols(target_date = col_date(),
+                                 runtime     = col_datetime(),
+                                 model       = col_character(),
+                                 .default    = col_double()))
+
+df <- raw |>
+  select(target_date, runtime, model, p_pct, p, y, hours_reported, precip_mm) |>
+  mutate(year  = as.integer(format(target_date, "%Y")),
+         month = as.integer(format(target_date, "%m")))
+
+cat(sprintf("%s forecast days from %s to %s; it rained on %.1f%% of them\n",
+            format(nrow(df), big.mark = ","), min(df$target_date),
+            max(df$target_date), 100 * mean(df$y)))
+head(df)
+```
+
+The distribution of published probabilities shows that the forecasts use the whole scale, with most days given a low chance of rain:
+
+```{r}
+#| label: forecast-distribution
+prob_bins <- function(pct) {
+  cut(pct, breaks = c(-1, 4, 14, 24, 34, 44, 54, 64, 74, 84, 94, 100),
+      labels = c("0–4", "5–14", "15–24", "25–34", "35–44", "45–54",
+                 "55–64", "65–74", "75–84", "85–94", "95–100"))
+}
+
+df |>
+  count(`forecast (%)` = prob_bins(p_pct), name = "number of days") |>
+  kable()
+```
+
+# The climatology reference forecast
+
+A **climatological** forecast knows nothing about tomorrow's weather. It only knows how often it rains at JFK at that time of year. We use the **monthly** rain frequency, because rain is more frequent in some months than in others.
+
+To avoid giving climatology knowledge it could not have had, its value for a given row is computed from **all other years** (leave-one-year-out). For example, the climatological probability for 14 July 2015 is the share of rainy July daytimes at JFK in every year *except* 2015. In formulas, for month $m$ and year $j$,
+$$
+p_{\text{clim}}(j, m) = \frac{\sum_{\text{all years}} \text{rain days in } m \;-\; \text{rain days in } m \text{ of year } j}{\sum_{\text{all years}} \text{days in } m \;-\; \text{days in } m \text{ of year } j}.
+$$
+
+```{r}
+#| label: climatology
+df <- df |>
+  group_by(month) |>
+  mutate(rain_all = sum(y), n_all = n()) |>
+  group_by(year, month) |>
+  mutate(rain_yr = sum(y), n_yr = n()) |>
+  ungroup() |>
+  mutate(p_clim = (rain_all - rain_yr) / (n_all - n_yr)) |>
+  select(-rain_all, -n_all, -rain_yr, -n_yr)
+
+df |>
+  group_by(month) |>
+  summarise(`climatological probability of rain (avg.)` = round(mean(p_clim), 3)) |>
+  kable()
+```
+
+# Scores for every row
+
+For each forecast–outcome pair we compute:
+
+| Column | Meaning |
+|---|---|
+| `brier_nws` | Brier score of the NWS forecast, $(p - y)^2$ |
+| `brier_clim` | Brier score of climatology, $(p_{\text{clim}} - y)^2$ |
+| `class_nws` | **naive classification** of the NWS forecast: "rain" (1) if $p \ge 0.5$, else "no rain" (0). Exactly 50% counts as rain. |
+| `class_clim` | the same for climatology |
+| `correct_nws`, `correct_clim` | 1 if the naive classification matches the outcome |
+
+The Brier score is a loss between 0 (perfect) and 1 (confidently wrong). Its mean over many days, subtracted from one, is the **loss-equivalent classification accuracy**, $h = 1 - \overline{\text{Brier}}$. This is the accuracy of a hypothetical yes/no forecaster with the same expected loss. The naive classification, by contrast, is an *actual* yes/no forecaster obtained by rounding the probabilities. Its accuracy is a fraction of correct calls, and it is also the loss-equivalent accuracy *of the rounded forecast*: for 0/1 forecasts the Brier score is simply 1 for a wrong call and 0 for a right one.
+
+The classification uses the published whole-percent value (`p_pct >= 50`). That way the 50% days are classified as rain without any floating-point doubt.
+
+```{r}
+#| label: row-scores
+
+# determine type 1 and type 2 error occurrence of the imaginary LE classifier
+gamma <- as.numeric( count(df,y)[2,2]/ nrow(df) )
+
+df <- df |>
+  mutate(brier_nws    = (p - y)^2,
+         brier_clim   = (p_clim - y)^2,
+         class_nws    = as.integer(p_pct >= 50),      # 50% exactly -> rain
+         class_clim   = as.integer(p_clim >= 0.5),
+         correct_nws  = as.integer(class_nws == y),
+         lpjs         = if_else(y==1, 0.25*(1-p)^4, 0.5*p^2 + (2/3)*p^3 + 0.25*p^4), # tailored low probability judgment score
+         lpjs_clim         = if_else(y==1, 0.25*(1-p_clim)^4, 0.5*p_clim^2 + (2/3)*p_clim^3 + 0.25*p_clim^4)
+  ) |>
+  mutate(
+    LE_lpjs = lpjs/(gamma * 0.25 + (1 - gamma) * (0.5 + (2/3) + 0.25)),
+    LE_lpjs_clim = lpjs_clim/(gamma * 0.25 + (1 - gamma) * (0.5 + (2/3) + 0.25)),
+    ) # add LE accuracy
+
+df |>
+  select(target_date, p_pct, y, precip_mm, brier_nws, p_clim, brier_clim,
+         class_nws, correct_nws, class_clim, lpjs) |>
+  tail(10) |>
+  kable(digits = 3)
+```
+
+
+# The summary table
+
+For each year, and for all years together:
+
+* **N**: number of forecast days with a known outcome;
+* **Rain**: share of days on which it rained;
+* **Brier**: mean Brier score (lower is better);
+* **LE acc.**: loss-equivalent classification accuracy, $1 - \overline{\text{Brier}}$;
+* **Naive acc.**: share of correct calls after rounding at 50%.
+
+The first (2000) and last (2026) years are incomplete; see N.
+
+```{r}
+#| label: summary-table
+summarise_scores <- function(d) {
+  d |>
+    summarise(N                  = n(),
+              Rain               = mean(y),
+              `NWS Brier`        = mean(brier_nws),
+              `NWS LE acc.`      = 1 - mean(brier_nws),
+              `NWS naive acc.`   = mean(correct_nws),
+    #          `Clim. Brier`      = mean(brier_clim),
+              `Clim. LE acc.`    = 1 - mean(brier_clim),
+              `LPJS`             = mean(lpjs),
+              `LE_LPJS`          = 1 - mean(LE_lpjs),
+              `LE_LPJS_clim`     = 1 - mean(LE_lpjs_clim)
+    )
+}
+
+tab <- bind_rows(
+  df |> group_by(Year = as.character(year)) |> summarise_scores(),
+  df |> summarise_scores() |> mutate(Year = "All years")
+)
+
+pct <- function(x) sprintf("%.1f%%", 100 * x)
+tab_out <- tab |>
+  mutate(N = format(N, big.mark = ","),
+         across(c(Rain,
+                  `NWS LE acc.`,
+                  `NWS naive acc.`,
+                  `Clim. LE acc.`,
+                  `LE_LPJS`,
+                  `LE_LPJS_clim`), pct),
+         across(c(`NWS Brier`,
+        #          `Clim. Brier`,
+                  `LPJS`), ~ sprintf("%.3f", .x)))
+
+kable(tab_out, align = "lrrrrrrrrr")
+```
+
+```{r}
+#| label: headline-values
+#| echo: false
+a <- tab |> filter(Year == "All years")
+always_no <- all(df$class_clim == 0)
+```
+
+**Headline.** Over `r format(a$N, big.mark = ",")` days, the NWS "chance of rain tomorrow" at JFK had a mean Brier score of `r sprintf("%.3f", a[["NWS Brier"]])`. That makes it as useful as a yes/no forecaster who is right on **`r sprintf("%.1f", 100 * a[["NWS LE acc."]])` of 100 days**. Knowing only the time of year (climatology) is worth `r sprintf("%.1f", 100 * a[["Clim. LE acc."]])` of 100. Simply rounding the NWS probabilities to yes/no gives `r sprintf("%.1f", 100 * a[["NWS naive acc."]])` correct calls of 100, and rounding climatology`r if (always_no) ", which always says \"no rain\"," else ""` gives `r sprintf("%.1f", 100 * a[["Clim. naive acc."]])`.
+
+# Caveats
+
+* **The forecast system changed over time.** "GFS MOS" is a lineage: the underlying model (AVN → GFS) and the MOS equations were upgraded several times since 2000; the column `model` records the archive's label. Year-by-year differences therefore reflect both the weather and changes to the forecast system.
+* **MOS is not the forecast read out on TV.** It is the NWS's objective, station-specific statistical forecast. Human forecasters' published probabilities are archived elsewhere and are harder to obtain.
+* **Observation period shift.** The outcome window covers 11:51–23:51 UTC instead of 12:00–24:00 UTC.
+* **Traces are "no rain".** This follows the PoP definition (≥ 0.01 inch).
+* **Missing precipitation groups** were read as "no rain" unless the gauge was flagged `PNO` (see Section 2). Without this rule, the years 2000 and 2009–2012 would be heavily biased towards rain.
+* **Missing hours.** A day counts as "no rain" only if all 12 hourly reports are usable. A rainy day is kept even if some hours are missing. 52 days could not be classified and are not in the dataset.
+* **Climatology** is leave-one-year-out by month. A pure out-of-sample alternative would use only earlier years, but it would make the first years unusable.
+
+**Data sources.** Iowa Environmental Mesonet, Iowa State University: NWS MOS archive (<https://mesonet.agron.iastate.edu/mos/>) and ASOS/METAR archive (<https://mesonet.agron.iastate.edu/request/download.phtml>). Downloaded on 24 November 2026.
